@@ -1,7 +1,7 @@
 // Film Grain Lab — physically-based film emulation (WebGPU)
 // Sources: local video / image / YouTube (tab share + Element Capture)
-import { SHADER_SRC } from './shaders.js?v=9';
-import { FILM_STOCKS, PRINT_STOCKS, GAUGES, DEFAULTS } from './film.js?v=9';
+import { SHADER_SRC } from './shaders.js?v=10';
+import { FILM_STOCKS, PRINT_STOCKS, GAUGES, DEFAULTS } from './film.js?v=10';
 
 'use strict';
 const $ = s => document.querySelector(s);
@@ -195,15 +195,18 @@ $('#ytCapture').addEventListener('click', async () => {
   const track = stream.getVideoTracks()[0];
   const wrap = $('#ytWrap');
   let mode = '';
-  if (window.RestrictionTarget && track.restrictTo) {
+  // YouTube プレイヤーを表示中にこのタブを共有したときだけ、プレイヤー要素だけを切り出す
+  // (他のタブ/ウィンドウ/画面なら、共有した映像をそのまま全面処理する)
+  const wantElem = !wrap.hidden;
+  if (wantElem && window.RestrictionTarget && track.restrictTo) {
     try { await track.restrictTo(await RestrictionTarget.fromElement(wrap)); mode = 'elem'; }
     catch (e) { console.warn('restrictTo failed', e); }
   }
-  if (!mode && window.CropTarget && track.cropTo) {
+  if (wantElem && !mode && window.CropTarget && track.cropTo) {
     try { await track.cropTo(await CropTarget.fromElement(wrap)); mode = 'crop'; }
     catch (e) { console.warn('cropTo failed', e); }
   }
-  if (!mode) { track.stop(); return toast('このブラウザは要素キャプチャに未対応です (Chrome 132+ 推奨)。「このタブ」を選んだか確認してください'); }
+  if (!mode) mode = 'full'; // 別のタブ・ウィンドウ・画面全体: 共有した映像をそのまま処理
   capStream = stream; capMode = mode;
   capVideo = document.createElement('video');
   capVideo.muted = true; capVideo.srcObject = stream;
@@ -220,11 +223,19 @@ $('#ytCapture').addEventListener('click', async () => {
     else if (isCanvasBlack()) toast('映像が黒いままです。共有で「このタブ」を選んだか、Chrome を最新にして試してください');
   }, 3000);
   setSource('capture');
-  // elem capture: the canvas overlay is NOT captured, so we can draw on top at full size
-  if (mode === 'elem') { canvas.classList.add('overlay'); $('#ytOverlayHint').hidden = false; }
-  else { canvas.classList.remove('overlay'); document.body.classList.add('sbs'); fitCanvas(); }
+  canvas.classList.remove('overlay'); document.body.classList.remove('sbs');
+  if (mode === 'elem') {
+    // elem capture: the canvas overlay is NOT captured, so we can draw on top at full size
+    canvas.classList.add('overlay'); $('#ytOverlayHint').hidden = false;
+    toast('処理を開始しました (Element Capture)');
+  } else if (mode === 'crop') {
+    document.body.classList.add('sbs'); fitCanvas();
+    toast('処理を開始しました (画面切り出し)。古い Chrome のため並列表示にします');
+  } else {
+    ytHide(); fitCanvas(); // 共有した別タブ / ウィンドウ / 画面をそのまま処理
+    toast('共有した画面をそのまま処理します。このタブ自体を全面共有すると合わせ鏡になるので注意');
+  }
   $('#ytCapture').textContent = '処理を停止';
-  toast(mode === 'elem' ? '処理を開始しました (Element Capture)' : '処理を開始しました (画面切り出し)。古い Chrome のため並列表示にします');
 });
 
 function isCanvasBlack() { // sample the captured frame (not the WebGPU canvas)
