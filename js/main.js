@@ -1,7 +1,7 @@
 // Film Grain Lab — physically-based film emulation (WebGPU)
 // Sources: local video / image / YouTube (tab share + Element Capture)
-import { SHADER_SRC } from './shaders.js?v=8';
-import { FILM_STOCKS, PRINT_STOCKS, GAUGES, DEFAULTS } from './film.js?v=8';
+import { SHADER_SRC } from './shaders.js?v=9';
+import { FILM_STOCKS, PRINT_STOCKS, GAUGES, DEFAULTS } from './film.js?v=9';
 
 'use strict';
 const $ = s => document.querySelector(s);
@@ -195,21 +195,30 @@ $('#ytCapture').addEventListener('click', async () => {
   const track = stream.getVideoTracks()[0];
   const wrap = $('#ytWrap');
   let mode = '';
-  try {
-    if (window.RestrictionTarget && track.restrictTo) {
-      await track.restrictTo(await RestrictionTarget.fromElement(wrap));
-      mode = 'elem';
-    } else if (window.CropTarget && track.cropTo) {
-      await track.cropTo(await CropTarget.fromElement(wrap));
-      mode = 'crop';
-    }
-  } catch (e) { console.warn('restrict/crop failed', e); }
+  if (window.RestrictionTarget && track.restrictTo) {
+    try { await track.restrictTo(await RestrictionTarget.fromElement(wrap)); mode = 'elem'; }
+    catch (e) { console.warn('restrictTo failed', e); }
+  }
+  if (!mode && window.CropTarget && track.cropTo) {
+    try { await track.cropTo(await CropTarget.fromElement(wrap)); mode = 'crop'; }
+    catch (e) { console.warn('cropTo failed', e); }
+  }
   if (!mode) { track.stop(); return toast('このブラウザは要素キャプチャに未対応です (Chrome 132+ 推奨)。「このタブ」を選んだか確認してください'); }
   capStream = stream; capMode = mode;
   capVideo = document.createElement('video');
   capVideo.muted = true; capVideo.srcObject = stream;
   await capVideo.play();
   track.addEventListener('ended', stopCapture);
+  // watchdog: no frames (wrong surface shared) or black frames (element not eligible)
+  let frames = 0;
+  const myVideo = capVideo;
+  const cb = () => { if (capVideo === myVideo) { frames++; myVideo.requestVideoFrameCallback(cb); } };
+  if (myVideo.requestVideoFrameCallback) myVideo.requestVideoFrameCallback(cb);
+  setTimeout(() => {
+    if (capVideo !== myVideo) return;
+    if (frames < 2) toast('共有した映像が届いていません。共有ダイアログで「このタブ」を選んでください');
+    else if (isCanvasBlack()) toast('映像が黒いままです。共有で「このタブ」を選んだか、Chrome を最新にして試してください');
+  }, 3000);
   setSource('capture');
   // elem capture: the canvas overlay is NOT captured, so we can draw on top at full size
   if (mode === 'elem') { canvas.classList.add('overlay'); $('#ytOverlayHint').hidden = false; }
@@ -217,6 +226,18 @@ $('#ytCapture').addEventListener('click', async () => {
   $('#ytCapture').textContent = '処理を停止';
   toast(mode === 'elem' ? '処理を開始しました (Element Capture)' : '処理を開始しました (画面切り出し)。古い Chrome のため並列表示にします');
 });
+
+function isCanvasBlack() { // sample the captured frame (not the WebGPU canvas)
+  try {
+    if (!capVideo || !capVideo.videoWidth) return true;
+    const c = document.createElement('canvas'); c.width = 32; c.height = 18;
+    const x = c.getContext('2d', { willReadFrequently: true });
+    x.drawImage(capVideo, 0, 0, 32, 18);
+    const d = x.getImageData(0, 0, 32, 18).data;
+    let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] + d[i+1] + d[i+2];
+    return s / (d.length / 4) < 3;
+  } catch { return false; }
+}
 
 function stopCapture() {
   if (!capStream) return;
