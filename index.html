@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Film Grain Lab — 物理ベース・フィルムエミュレーション</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-src="none">
+
+<header>
+  <h1>Film Grain Lab</h1>
+  <span class="sub">銀塩3層乳剤 + Booleanモデル粒状 + ネガ→ポジ転写 + ACES 2.0 — WebGPU</span>
+  <span id="fps"></span>
+</header>
+
+<div id="fatal" hidden></div>
+<div id="toast"></div>
+
+<main>
+  <div id="stage">
+    <div id="ytWrap" hidden>
+      <iframe id="ytFrame" title="YouTube player" allow="autoplay; encrypted-media" allowfullscreen></iframe>
+    </div>
+    <canvas id="gpuCanvas"></canvas>
+    <div id="zoomInfo"></div>
+    <div id="ytOverlayHint" hidden>処理結果を表示中 — 再生操作は右の「YouTube 操作」ボタンで</div>
+    <div id="dropHint">動画 / 画像ファイルをここにドロップ<br><small>または右のパネルから YouTube を読み込み</small></div>
+    <div id="transport" hidden>
+      <button id="playBtn">▶</button>
+      <input id="seek" type="range" min="0" max="0" step="0.05" value="0">
+      <span id="time">-</span>
+    </div>
+  </div>
+
+  <aside id="panel">
+    <section>
+      <h2>ソース</h2>
+      <label class="filebtn">ファイルを開く (動画 / 画像)<input id="filePick" type="file" accept="video/*,image/*" hidden></label>
+      <div id="srcName" class="dim">未選択</div>
+      <div id="ytPanel">
+        <div class="row">
+          <input id="ytUrl" type="text" placeholder="YouTube URL または動画ID">
+          <button id="ytLoad">読込</button>
+        </div>
+        <div class="row">
+          <button id="ytCapture" disabled>処理を開始 (タブ共有)</button>
+        </div>
+        <div class="row ytctl">
+          <span class="dim">YouTube 操作:</span>
+          <button id="ytBack">−10s</button>
+          <button id="ytPlay">再生 / 停止</button>
+          <button id="ytFwd">+10s</button>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>フィルム (ネガ)</h2>
+      <label>ストック <select id="stockSel"></select></label>
+      <label>ゲージ <select id="gaugeSel"></select></label>
+      <label>露出 <input id="exposure" type="range" min="-4" max="4" step="0.1" value="0"><span id="exposureV"></span></label>
+      <label>DIRカプラー <input id="dirScale" type="range" min="0" max="2.5" step="0.05" value="1"><span id="dirV"></span></label>
+      <label>ハレーション <input id="halScale" type="range" min="0" max="3" step="0.05" value="1"><span id="halV"></span></label>
+      <label class="chk"><input id="bypassChk" type="checkbox">フィルムをバイパス (素通し)</label>
+    </section>
+
+    <section>
+      <h2>グレイン</h2>
+      <label>方式 <select id="grainMode">
+        <option value="0">物理 (Booleanモデル / モンテカルロ)</option>
+        <option value="1">高速近似 (帯域制限ガウス)</option>
+      </select></label>
+      <label>強度 <input id="intensity" type="range" min="0" max="2" step="0.02" value="1"><span id="intensityV"></span></label>
+      <label>粒径倍率 <input id="sizeMul" type="range" min="0.3" max="4" step="0.05" value="1"><span id="sizeMulV"></span></label>
+      <label>サンプル数 <input id="samples" type="range" min="4" max="128" step="4" value="32"><span id="samplesV"></span></label>
+      <label>フィルタσ <input id="blurSigma" type="range" min="2" max="40" step="1" value="10"><span id="blurV"></span></label>
+      <label>近似ゲイン <input id="fastGain" type="range" min="0" max="3" step="0.05" value="0.4"><span id="fastGainV"></span></label>
+      <label>色分離 <input id="chromaSep" type="range" min="0" max="1" step="0.02" value="0.5"><span id="chromaSepV"></span></label>
+      <div class="sub3">
+        <label>シャドウ <input id="toneS" type="range" min="0" max="2" step="0.05" value="1"><span id="toneSV"></span></label>
+        <label>ミッド <input id="toneM" type="range" min="0" max="2" step="0.05" value="1"><span id="toneMV"></span></label>
+        <label>ハイライト <input id="toneH" type="range" min="0" max="2" step="0.05" value="1"><span id="toneHV"></span></label>
+      </div>
+    </section>
+
+    <section>
+      <h2>プリント (ポジ)</h2>
+      <label>プリントストック <select id="printSel"></select></label>
+      <label>ライト R <input id="plR" type="range" min="-0.5" max="0.5" step="0.01" value="0"><span id="plRV"></span></label>
+      <label>ライト G <input id="plG" type="range" min="-0.5" max="0.5" step="0.01" value="0"><span id="plGV"></span></label>
+      <label>ライト B <input id="plB" type="range" min="-0.5" max="0.5" step="0.01" value="0"><span id="plBV"></span></label>
+    </section>
+
+    <section>
+      <h2>メカ / 劣化</h2>
+      <label>ゲートウィーブ <input id="weave" type="range" min="0" max="3" step="0.05" value="0.35"><span id="weaveV"></span></label>
+      <label>フリッカー <input id="flicker" type="range" min="0" max="0.3" step="0.005" value="0.04"><span id="flickerV"></span></label>
+      <label>ビネット <input id="vignette" type="range" min="0" max="1" step="0.02" value="0.12"><span id="vigV"></span></label>
+      <label>ダスト <input id="dust" type="range" min="0" max="1" step="0.02" value="0"><span id="dustV"></span></label>
+      <label>スクラッチ <input id="scratch" type="range" min="0" max="1" step="0.02" value="0"><span id="scrV"></span></label>
+    </section>
+
+    <section>
+      <h2>出力 (ACES 2.0)</h2>
+      <label class="chk"><input id="hdrChk" type="checkbox">HDR 出力 (extended range)</label>
+      <label>ピーク輝度 <select id="peakNits">
+        <option value="600">600 nit</option>
+        <option value="1000" selected>1000 nit</option>
+        <option value="4000">4000 nit</option>
+      </select></label>
+      <label>彩度 <input id="satTrim" type="range" min="0" max="1.5" step="0.02" value="1"><span id="satV"></span></label>
+      <label>表示 <select id="showMode">
+        <option value="0">結果</option>
+        <option value="1">元映像</option>
+        <option value="2">ネガ</option>
+      </select></label>
+      <label>比較スプリット <input id="split" type="range" min="0" max="1" step="0.01" value="0"><span id="splitV"></span></label>
+      <button id="shot">スクリーンショットを保存</button>
+      <div class="dim small">ホイールで拡大 (最大×40)、ドラッグで移動、ダブルクリックで等倍。粒子は解像度非依存モデルなので拡大しても構造が見えます。</div>
+    </section>
+  </aside>
+</main>
+
+<video id="lv" hidden playsinline></video>
+<script type="module" src="js/main.js?v=8"></script>
+</body>
+</html>
