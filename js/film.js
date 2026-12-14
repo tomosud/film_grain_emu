@@ -111,6 +111,7 @@ export const DEFAULTS = {
   grainIntensity: 1.0,
   fastGain: 0.4,
   chromaSep: 0.5,
+  autoPerf: true,
   toneS: 1.0, toneM: 1.0, toneH: 1.0,
   dirScale: 1.0,
   halScale: 1.0,

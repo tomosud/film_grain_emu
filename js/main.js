@@ -22,7 +22,9 @@ const S = {
 };
 
 // ---------------------------------------------------------------- WebGPU
-let device, ctx, pipeline, pipelineDev, shaderMod, uniformBuf, sampler, srcTex, devTex, srcW = 0, srcH = 0, bindGroup, bindGroupDev, curFmt = '';
+let device, ctx, pipeline, pipelineDev, pipelineGrain, shaderMod, uniformBuf, sampler, tileSampGPU, srcTex, devTex, grainTileTex, srcW = 0, srcH = 0, bindGroup, bindGroupDev, bindGroupGrain, curFmt = '';
+let tileDirty = true, lastTileKey = '';
+const TILE_SIZE = 512;
 const UNAMES = ['srcSize','view','zoomPan','exposure','grain0','layerR','layerSig','grainMisc',
   'negMatR','negMatG','negMatB','curveR','curveG','curveB','dir','printCrv','printL',
   'halation','halTint','fx','outp'];
@@ -48,6 +50,17 @@ async function initGPU() {
     fragment: { module: shaderMod, entryPoint: 'fs_dev', targets: [{ format: 'rgba16float' }] },
     primitive: { topology: 'triangle-list' },
   });
+  pipelineGrain = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shaderMod, entryPoint: 'vs' },
+    fragment: { module: shaderMod, entryPoint: 'fs_grain', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list' },
+  });
+  tileSampGPU = device.createSampler({ addressModeU: 'repeat', addressModeV: 'repeat', magFilter: 'linear', minFilter: 'linear' });
+  grainTileTex = device.createTexture({ size: [TILE_SIZE, TILE_SIZE], format: 'rgba16float',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+  bindGroupGrain = device.createBindGroup({ layout: pipelineGrain.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: { buffer: uniformBuf } } ] });
   makeSrcTex(16, 16);
   configureCanvas();
   return true;
@@ -96,8 +109,14 @@ function fitCanvas() {
   if (bar > ar) { h = box.height; w = h * ar; } else { w = box.width; h = w / ar; }
   canvas.style.width = w + 'px'; canvas.style.height = h + 'px';
   const dpr = Math.min(devicePixelRatio || 1, 2);
-  canvas.width = Math.max(8, Math.round(w * dpr));
-  canvas.height = Math.max(8, Math.round(h * dpr));
+  let bw = Math.max(8, Math.round(w * dpr)), bh = Math.max(8, Math.round(h * dpr));
+  // not zoomed: rendering more pixels than the source adds cost but no detail
+  if (S.zoom <= 1.001 && srcW > 8 && bw > srcW) {
+    const s = srcW / bw;
+    bw = Math.round(bw * s); bh = Math.round(bh * s);
+  }
+  if (canvas.width !== bw) canvas.width = bw;
+  if (canvas.height !== bh) canvas.height = bh;
   const yw = $('#ytWrap');
   if (yw) { yw.style.width = w + 'px'; yw.style.height = h + 'px'; }
 }
@@ -302,7 +321,10 @@ canvas.addEventListener('pointermove', e => {
 });
 canvas.addEventListener('pointerup', () => dragging = null);
 canvas.addEventListener('dblclick', () => { S.zoom = 1; S.panX = 0; S.panY = 0; uiZoom(); });
-function uiZoom() { $('#zoomInfo').textContent = S.zoom <= 1 ? '' : `×${S.zoom.toFixed(1)} (ダブルクリックで戻す)`; }
+function uiZoom() {
+  $('#zoomInfo').textContent = S.zoom <= 1 ? '' : `×${S.zoom.toFixed(1)} (ダブルクリックで戻す)`;
+  fitCanvas(); // zoomed-in rendering gets the full backing resolution
+}
 
 // ---------------------------------------------------------------- UI binding
 function bind(id, key, fn) {
@@ -349,7 +371,7 @@ function initUI() {
   bind('#weave', 'weave'); bind('#flicker', 'flicker'); bind('#vignette', 'vignette');
   bind('#dust', 'dust'); bind('#scratch', 'scratch'); bind('#satTrim', 'satTrim');
   bind('#split', 'split'); bind('#plR', 'plR'); bind('#plG', 'plG'); bind('#plB', 'plB');
-  bind('#chromaSep', 'chromaSep');
+  bind('#chromaSep', 'chromaSep'); bind('#autoPerf', 'autoPerf');
   $('#grainMode').addEventListener('change', e => { S.grainMode = +e.target.value; });
   $('#grainMode').value = S.grainMode;
   $('#showMode').addEventListener('change', e => { S.showMode = +e.target.value; });
@@ -441,8 +463,13 @@ function packUniforms(t) {
   const weaveAmp = S.weave * srcH / 1080;
   const flick = 1 + (flickerV - 1) * (S.flicker > 0 ? 1 : 0) * clamp(S.flicker * 25, 0, 1);
 
+  // tile zoom bucket: when zoomed in, regenerate the grain plate at finer scale
+  const tzEff = S.zoom <= 1 ? 1 : Math.pow(1.5, Math.round(Math.log(S.zoom) / Math.log(1.5)));
+  const tileKey = `${rPx.map(v => v.toFixed(4)).join(',')}|${stock.grainSig.join(',')}|${blurPx.toFixed(3)}|${S.samples}|${tzEff.toFixed(3)}`;
+  if (tileKey !== lastTileKey) { lastTileKey = tileKey; tileDirty = true; }
+
   setU('srcSize', srcW, srcH, t, grainFrame);
-  setU('view', canvas.width, canvas.height, S.showMode === 0 ? S.split : 0, 0);
+  setU('view', canvas.width, canvas.height, S.showMode === 0 ? S.split : 0, tzEff);
   setU('zoomPan', S.zoom, S.panX, S.panY, S.chromaSep);
   setU('exposure', S.exposure, flick, weaveSt.x * weaveAmp * 3, weaveSt.y * weaveAmp * 3);
   setU('grain0', S.grainMode, S.samples, blurPx, (grainFrame * 2654435761) >>> 8 & 0xffff);
@@ -478,6 +505,20 @@ function uploadFrame() {
   } catch (e) { /* frame not ready */ }
 }
 
+// GPU pacing: never queue a new frame while the last one is still on the GPU.
+// Unbounded queuing is what froze the whole browser — rAF kept submitting
+// 100ms+ frames faster than the GPU finished them.
+let gpuBusy = false, gpuMs = 0, gpuMsAvg = 0, lastAutoDrop = 0, renderedN = 0;
+function autoGuard() {
+  if (!S.autoPerf || S.grainMode !== 0 || gpuMsAvg < 90 || S.samples <= 16) return;
+  const now = performance.now();
+  if (now - lastAutoDrop < 2000) return;
+  lastAutoDrop = now;
+  S.samples = Math.max(16, S.samples - 8);
+  const el = $('#samples'); el.value = S.samples; updateLabels();
+  toast(`GPUが重いため (平均${gpuMsAvg.toFixed(0)}ms/フレーム) サンプル数を${S.samples}に下げました`);
+}
+
 function frame(t) {
   requestAnimationFrame(frame);
   if (!device) return;
@@ -487,13 +528,17 @@ function frame(t) {
     imgAcc += dt;
     if (imgAcc >= 1 / 24) { imgAcc = 0; tickSourceFrame(); }
   }
+  fpsAcc += dt;
+  if (gpuBusy) { fpsTick(t); return; } // GPU still chewing the last frame: skip, keep UI alive
   uploadFrame();
   if (!bindGroup) {
     bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: uniformBuf } },
       { binding: 1, resource: srcTex.createView() },
       { binding: 2, resource: sampler },
-      { binding: 3, resource: devTex.createView() } ] });
+      { binding: 3, resource: devTex.createView() },
+      { binding: 4, resource: grainTileTex.createView() },
+      { binding: 5, resource: tileSampGPU } ] });
     bindGroupDev = device.createBindGroup({ layout: pipelineDev.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: uniformBuf } },
       { binding: 1, resource: srcTex.createView() },
@@ -502,6 +547,13 @@ function frame(t) {
   packUniforms(t / 1000);
   device.queue.writeBuffer(uniformBuf, 0, U);
   const enc = device.createCommandEncoder();
+  // pass G (rare): bake the Boolean grain plate when grain params changed
+  if (tileDirty && S.grainMode === 0) {
+    tileDirty = false;
+    const pG = enc.beginRenderPass({ colorAttachments: [{ view: grainTileTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 0.5, a: 1 } }] });
+    pG.setPipeline(pipelineGrain); pG.setBindGroup(0, bindGroupGrain); pG.draw(3);
+    pG.end();
+  }
   // pass A: develop the negative at source resolution (grain-free fractions)
   const passA = enc.beginRenderPass({ colorAttachments: [{ view: devTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }] });
   passA.setPipeline(pipelineDev); passA.setBindGroup(0, bindGroupDev); passA.draw(3);
@@ -511,10 +563,47 @@ function frame(t) {
   pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.draw(3);
   pass.end();
   device.queue.submit([enc.finish()]);
-  // fps
-  fpsAcc += dt; fpsN++;
-  if (t - fpsAt > 500) { $('#fps').textContent = `${(fpsN / fpsAcc).toFixed(0)} fps · ${srcW}×${srcH}`; fpsAcc = 0; fpsN = 0; fpsAt = t; }
+  gpuBusy = true; renderedN++;
+  const t0 = performance.now();
+  device.queue.onSubmittedWorkDone().then(() => {
+    gpuBusy = false;
+    gpuMs = performance.now() - t0;
+    gpuMsAvg = gpuMsAvg ? gpuMsAvg * 0.85 + gpuMs * 0.15 : gpuMs;
+    autoGuard();
+  });
+  fpsTick(t);
 }
+
+function fpsTick(t) {
+  if (t - fpsAt > 500 && fpsAcc > 0) {
+    $('#fps').textContent = `${(renderedN / fpsAcc).toFixed(0)} fps · GPU ${gpuMsAvg.toFixed(0)}ms · ${srcW}×${srcH} → ${canvas.width}×${canvas.height}`;
+    fpsAcc = 0; renderedN = 0; fpsAt = t;
+  }
+}
+// debug/benchmark handle
+window.__fgl = () => ({ gpuMs: +gpuMs.toFixed(1), gpuMsAvg: +gpuMsAvg.toFixed(1), samples: S.samples, mode: S.grainMode, canvas: [canvas.width, canvas.height], src: [srcW, srcH] });
+// offscreen benchmark: pure GPU cost at source resolution, no canvas presentation
+window.__bench = async (grainMode, samples, iters = 20) => {
+  const saveM = S.grainMode, saveS = S.samples;
+  S.grainMode = grainMode; S.samples = samples;
+  const tex = device.createTexture({ size: [srcW, srcH], format: curFmt, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  packUniforms(performance.now() / 1000);
+  device.queue.writeBuffer(uniformBuf, 0, U);
+  await device.queue.onSubmittedWorkDone();
+  const t0 = performance.now();
+  const enc = device.createCommandEncoder();
+  for (let i = 0; i < iters; i++) {
+    const pA = enc.beginRenderPass({ colorAttachments: [{ view: devTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }] });
+    pA.setPipeline(pipelineDev); pA.setBindGroup(0, bindGroupDev); pA.draw(3); pA.end();
+    const p = enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+    p.setPipeline(pipeline); p.setBindGroup(0, bindGroup); p.draw(3); p.end();
+  }
+  device.queue.submit([enc.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  const ms = (performance.now() - t0) / iters;
+  tex.destroy(); S.grainMode = saveM; S.samples = saveS;
+  return +ms.toFixed(2);
+};
 
 // ---------------------------------------------------------------- boot
 (async () => {

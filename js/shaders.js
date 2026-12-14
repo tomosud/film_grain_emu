@@ -34,6 +34,8 @@ struct U {
 @group(0) @binding(1) var srcTex : texture_2d<f32>;
 @group(0) @binding(2) var srcSamp : sampler;
 @group(0) @binding(3) var devTex : texture_2d<f32>; // developed fractions from fs_dev (main pass only)
+@group(0) @binding(4) var grainTile : texture_2d<f32>; // Boolean-model grain plate (main pass only)
+@group(0) @binding(5) var tileSamp : sampler;          // repeat-addressing sampler for the plate
 
 // ---------------------------------------------------------------- vertex
 struct VSOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
@@ -137,44 +139,30 @@ fn fs_dev(in: VSOut) -> @location(0) vec4f {
 // grain centers ~ Poisson(lambda(p)), lambda = -ln(1-p) / (pi*E[r^2]),
 // output = MC estimate of coverage probability after Gaussian filtering.
 
-const P_EPS = 0.999;
+// The Boolean realization is rendered ONCE into a tiling 512x512 texture
+// (grainTile) whenever grain parameters change — like a physically generated
+// grain plate. Per video frame the tile is only sampled at a random offset,
+// so the per-frame cost is a few texture reads instead of a Monte Carlo run.
+const TILE = 512.0;
 
-fn grainMC(pixPos: vec2f, layer: u32, rMean: f32, sigLog: f32, pTarget: f32) -> f32 {
-  let seed = u32(u.grain0.w);
-  let nSamples = max(u32(u.grain0.y), 1u);
-  let sigBlur = u.grain0.z;
+// MC coverage of the Boolean model at constant reference level p=0.5.
+// pixPos is in TILE texels; rMean/sigBlur are already scaled to texels.
+fn grainMCTile(pixPos: vec2f, layer: u32, rMean: f32, sigLog: f32) -> f32 {
+  let seed = 0x1234ABCu ^ (layer * 0x9E3779B9u); // fixed: frame variation comes from tile offsets
+  let nS = min(max(u32(u.grain0.y), 8u), 64u);
+  let tz = max(u.view.w, 1.0);
+  let sigBlur = max(u.grain0.z * tz, 0.05);
 
-  // lognormal radius params
   let sl = max(sigLog, 1e-4);
-  let muLog = log(rMean) - 0.5*sl*sl;
+  let muLog = log(max(rMean, 0.05)) - 0.5*sl*sl;
   let er2 = exp(2.0*muLog + 2.0*sl*sl);        // E[r^2]
-  let rMax = exp(muLog + 3.0*sl);               // clamp radius
+  let rMax = exp(muLog + 3.0*sl);
   let cell = max(rMax, 0.5);
+  let lamC = 0.6931472 / (3.14159265 * er2) * cell * cell; // -ln(1-0.5)/(pi E[r^2]) * cellArea
 
-  // precompute lambda*cellArea for the 3x3 neighborhood (inhomogeneous)
-  var lam : array<f32, 9>;
-  let baseCell = vec2i(floor(pixPos / cell));
-  let invSize = 1.0 / u.srcSize.xy;
-  for (var j = 0; j < 3; j++) {
-    for (var i = 0; i < 3; i++) {
-      let c = baseCell + vec2i(i-1, j-1);
-      let centerPx = (vec2f(c) + 0.5) * cell;
-      let p = textureSampleLevel(devTex, srcSamp, clamp(centerPx * invSize, vec2f(0.0), vec2f(1.0)), 0.0);
-      var pv : f32;
-      if (layer == 0u) { pv = p.x; }
-      else if (layer == 1u) { pv = p.y; }
-      else if (layer == 2u) { pv = p.z; }
-      else { pv = p.w; } // layer 3: mono silver (luma)
-      pv = clamp(pv, 0.0, P_EPS);
-      lam[j*3+i] = -log(1.0 - pv) / (3.14159265 * er2) * cell * cell;
-    }
-  }
-
-  // sample offsets first (stratified Box-Muller), then generate each grain ONCE
-  // and test all samples against it — bitmask coverage, early-out when full
-  let nS = min(nSamples, 64u);
+  // stratified Box-Muller sample offsets
   var offs : array<vec2f, 64>;
-  var sState = hash1(vec3u(bitcast<u32>(pixPos.x), bitcast<u32>(pixPos.y), seed ^ (layer*0x9E3779B9u)));
+  var sState = hash1(vec3u(bitcast<u32>(pixPos.x), bitcast<u32>(pixPos.y), seed));
   for (var s = 0u; s < nS; s++) {
     let r1 = (f32(s) + nextRand(&sState)) / f32(nS);
     let mm = sqrt(-2.0*log(max(1.0 - r1, 1e-7)));
@@ -184,13 +172,16 @@ fn grainMC(pixPos: vec2f, layer: u32, rMean: f32, sigLog: f32, pTarget: f32) -> 
   let fullLo = select((1u << nS) - 1u, 0xFFFFFFFFu, nS >= 32u);
   let fullHi = select(0u, select((1u << (nS - 32u)) - 1u, 0xFFFFFFFFu, nS >= 64u), nS > 32u);
   var covLo = 0u; var covHi = 0u;
+  let baseCell = vec2i(floor(pixPos / cell));
+  let L = exp(-min(lamC, 8.0));
   for (var j = 0; j < 3; j++) {
     for (var i = 0; i < 3; i++) {
       if (covLo == fullLo && covHi == fullHi) { break; }
-      let c = baseCell + vec2i(i-1, j-1);
-      // deterministic per-cell RNG stream (grains identical for every sample)
-      var cState = hash1(vec3u(u32(c.x+32768), u32(c.y+32768), seed ^ (layer*0x85EBCA6Bu) ^ 0xC2B2AE35u));
-      let L = exp(-min(lam[j*3+i], 8.0));
+      // wrap cells so the tile is seamless (cell count rounded per tile)
+      let nCell = max(i32(round(TILE / cell)), 1);
+      var c = baseCell + vec2i(i-1, j-1);
+      let cw = vec2i((c.x % nCell + nCell) % nCell, (c.y % nCell + nCell) % nCell);
+      var cState = hash1(vec3u(u32(cw.x), u32(cw.y), seed ^ 0xC2B2AE35u));
       var k = 0u; var pprod = 1.0;
       loop {
         pprod *= nextRand(&cState);
@@ -199,7 +190,7 @@ fn grainMC(pixPos: vec2f, layer: u32, rMean: f32, sigLog: f32, pTarget: f32) -> 
         let gx = nextRand(&cState); let gy = nextRand(&cState);
         let gr = nextRand(&cState);
         let center = (vec2f(c) + vec2f(gx, gy)) * cell;
-        let radius = min(exp(muLog + sl * (gr*2.0-1.0)*1.6), rMax); // cheap ~gauss via uniform stretch
+        let radius = min(exp(muLog + sl * (gr*2.0-1.0)*1.6), rMax);
         let r2 = radius*radius;
         for (var s = 0u; s < nS; s++) {
           let bitLo = select(0u, 1u << s, s < 32u);
@@ -212,14 +203,39 @@ fn grainMC(pixPos: vec2f, layer: u32, rMean: f32, sigLog: f32, pTarget: f32) -> 
     }
   }
   let hits = countOneBits(covLo) + countOneBits(covHi);
-  // Wiener shrink: remove the white estimator noise (var ~ p(1-p)/N) while
-  // keeping the true filtered-Boolean grain variance (~ p(1-p)*ag/(ag+af))
+  // Wiener shrink: drop the white estimator noise, keep the true grain variance
   let c = f32(hits) / f32(nS);
   let ag = 3.14159265 * er2;
   let af = 12.566 * sigBlur * sigBlur + 1.0;
   let nF = f32(nS);
   let shrink = nF * ag / (nF * ag + ag + af);
-  return clamp(pTarget + (c - pTarget) * shrink, 0.0, 1.0);
+  return 0.5 + (c - 0.5) * shrink;
+}
+
+// grain-plate pass: deviation field per layer at p=0.5, in tile texels
+@fragment
+fn fs_grain(in: VSOut) -> @location(0) vec4f {
+  let tz = max(u.view.w, 1.0);
+  let p = in.pos.xy;
+  return vec4f(
+    grainMCTile(p, 0u, u.layerR.x * tz, u.layerSig.x),
+    grainMCTile(p, 1u, u.layerR.y * tz, u.layerSig.y),
+    grainMCTile(p, 2u, u.layerR.z * tz, u.layerSig.z),
+    1.0);
+}
+
+// per-frame lookup of the grain plate: random offset + sign flip per layer
+fn tileDeviation(pixPos: vec2f, layer: u32) -> f32 {
+  let tz = max(u.view.w, 1.0);
+  let fr = u32(u.srcSize.w);
+  let h = pcg3d(vec3u(fr, 0x9E37u + layer, 0x85EB11u));
+  let off = vec2f(f32(h.x & 8191u), f32(h.y & 8191u)) * 0.25;
+  let tuv = (pixPos * tz + off) / TILE;
+  let smp = textureSampleLevel(grainTile, tileSamp, tuv, 0.0);
+  var v : f32;
+  if (layer == 0u) { v = smp.x; } else if (layer == 1u) { v = smp.y; } else { v = smp.z; }
+  let sgn = select(1.0, -1.0, (h.z & 1u) == 1u);
+  return (v - 0.5) * sgn;
 }
 
 // fast approximation: band-limited Gaussian value noise, std ~ sqrt(p(1-p)) scaled by grain/filter area ratio
@@ -394,15 +410,20 @@ fn fs(in: VSOut) -> @location(0) vec4f {
     // single silver layer, luminance-driven, fully correlated across channels
     let lum = dot(pT, vec3f(0.30,0.55,0.15));
     var g : f32;
-    if (mcMode) { g = grainMC(pixPos, 3u, u.layerR.x, u.layerSig.x, lum); }
+    if (mcMode) {
+      // deviation at reference p=0.5, rescaled to the local Bernoulli variance
+      g = lum + tileDeviation(pixPos, 0u) * 2.0 * sqrt(max(lum*(1.0-lum), 0.0));
+    }
     else { g = grainFast(pixPos, lum, 3u, u.layerR.x); }
     pG = clamp(pT + vec3f(g - lum), vec3f(0.0), vec3f(1.0));
   } else {
     if (mcMode) {
-      pG = vec3f(
-        grainMC(pixPos, 0u, u.layerR.x, u.layerSig.x, pT.x),
-        grainMC(pixPos, 1u, u.layerR.y, u.layerSig.y, pT.y),
-        grainMC(pixPos, 2u, u.layerR.z, u.layerSig.z, pT.z));
+      let d = vec3f(
+        tileDeviation(pixPos, 0u),
+        tileDeviation(pixPos, 1u),
+        tileDeviation(pixPos, 2u));
+      let amp = 2.0 * sqrt(max(pT * (vec3f(1.0) - pT), vec3f(0.0)));
+      pG = clamp(pT + d * amp, vec3f(0.0), vec3f(1.0));
       // chroma separation control: project grain deviation onto luma when < 1
       let dev = pG - pT;
       let lumDev = dot(dev, vec3f(0.30, 0.55, 0.15));
