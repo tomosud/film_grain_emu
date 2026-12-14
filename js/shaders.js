@@ -33,6 +33,7 @@ struct U {
 @group(0) @binding(0) var<uniform> u : U;
 @group(0) @binding(1) var srcTex : texture_2d<f32>;
 @group(0) @binding(2) var srcSamp : sampler;
+@group(0) @binding(3) var devTex : texture_2d<f32>; // developed fractions from fs_dev (main pass only)
 
 // ---------------------------------------------------------------- vertex
 struct VSOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
@@ -116,14 +117,19 @@ fn layerLogE(ap1: vec3f, hal: vec3f) -> vec3f {
   return log(max(e, vec3f(1e-6))) / log(10.0);
 }
 
-// target developed fractions (pre-grain) for a given uv — used for cell-center lambda
-fn targetP(uv: vec2f) -> vec3f {
-  let ap1 = sampleSceneLinear(uv);
-  let logE = layerLogE(ap1, vec3f(0.0));
-  return vec3f(
+// ---------------------------------------------------------------- pass A: development
+// Renders the grain-free developed fractions (incl. halation) once per SOURCE pixel
+// into devTex, so the grain pass never re-evaluates the film chain per cell.
+@fragment
+fn fs_dev(in: VSOut) -> @location(0) vec4f {
+  let ap1 = sampleSceneLinear(in.uv);
+  let hal = halationExposure(in.uv);
+  let logE = layerLogE(ap1, hal);
+  let p = vec3f(
     devFraction(logE.x, u.curveR),
     devFraction(logE.y, u.curveG),
     devFraction(logE.z, u.curveB));
+  return vec4f(p, dot(p, vec3f(0.30, 0.55, 0.15)));
 }
 
 // ---------------------------------------------------------------- Boolean-model grain (Monte Carlo)
@@ -153,12 +159,12 @@ fn grainMC(pixPos: vec2f, layer: u32, rMean: f32, sigLog: f32, pTarget: f32) -> 
     for (var i = 0; i < 3; i++) {
       let c = baseCell + vec2i(i-1, j-1);
       let centerPx = (vec2f(c) + 0.5) * cell;
-      let p = targetP(centerPx * invSize);
+      let p = textureSampleLevel(devTex, srcSamp, clamp(centerPx * invSize, vec2f(0.0), vec2f(1.0)), 0.0);
       var pv : f32;
       if (layer == 0u) { pv = p.x; }
       else if (layer == 1u) { pv = p.y; }
       else if (layer == 2u) { pv = p.z; }
-      else { pv = dot(p, vec3f(0.30, 0.55, 0.15)); } // layer 3: mono silver (luma)
+      else { pv = p.w; } // layer 3: mono silver (luma)
       pv = clamp(pv, 0.0, P_EPS);
       lam[j*3+i] = -log(1.0 - pv) / (3.14159265 * er2) * cell * cell;
     }
@@ -376,16 +382,10 @@ fn fs(in: VSOut) -> @location(0) vec4f {
     return vec4f(applyACES2(ap1, Lp, hdr), 1.0);
   }
 
-  // ---- 1. exposure of the negative (incl. halation re-exposure)
-  let ap1 = sampleSceneLinear(uv);
-  let hal = halationExposure(uv);
-  let logE = layerLogE(ap1, hal);
-
-  // ---- 2. development: target fractions, then grain realization per layer
-  var pT = vec3f(
-    devFraction(logE.x, u.curveR),
-    devFraction(logE.y, u.curveG),
-    devFraction(logE.z, u.curveB));
+  // ---- 1+2. development (exposure, halation, H&D) was rendered into devTex by
+  // pass A at source resolution; here we only realize the grain on top of it.
+  let dev4 = textureSampleLevel(devTex, srcSamp, uv, 0.0);
+  var pT = dev4.xyz;
 
   let mono = u.layerSig.w > 0.5;
   var pG : vec3f;

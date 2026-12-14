@@ -1,7 +1,9 @@
 // Film Grain Lab — physically-based film emulation (WebGPU)
 // Sources: local video / image / YouTube (tab share + Element Capture)
-import { SHADER_SRC } from './shaders.js?v=11';
-import { FILM_STOCKS, PRINT_STOCKS, GAUGES, DEFAULTS } from './film.js?v=11';
+// cache buster: index.html loads main.js with ?v=<timestamp>; pass it down
+const __v = new URL(import.meta.url).searchParams.get('v') || Date.now();
+const { SHADER_SRC } = await import(`./shaders.js?v=${__v}`);
+const { FILM_STOCKS, PRINT_STOCKS, GAUGES, DEFAULTS } = await import(`./film.js?v=${__v}`);
 
 'use strict';
 const $ = s => document.querySelector(s);
@@ -20,7 +22,7 @@ const S = {
 };
 
 // ---------------------------------------------------------------- WebGPU
-let device, ctx, pipeline, uniformBuf, sampler, srcTex, srcW = 0, srcH = 0, bindGroup, curFmt = '';
+let device, ctx, pipeline, pipelineDev, shaderMod, uniformBuf, sampler, srcTex, devTex, srcW = 0, srcH = 0, bindGroup, bindGroupDev, curFmt = '';
 const UNAMES = ['srcSize','view','zoomPan','exposure','grain0','layerR','layerSig','grainMisc',
   'negMatR','negMatG','negMatB','curveR','curveG','curveB','dir','printCrv','printL',
   'halation','halTint','fx','outp'];
@@ -39,6 +41,13 @@ async function initGPU() {
   ctx = canvas.getContext('webgpu');
   uniformBuf = device.createBuffer({ size: U.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  shaderMod = device.createShaderModule({ code: SHADER_SRC });
+  pipelineDev = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shaderMod, entryPoint: 'vs' },
+    fragment: { module: shaderMod, entryPoint: 'fs_dev', targets: [{ format: 'rgba16float' }] },
+    primitive: { topology: 'triangle-list' },
+  });
   makeSrcTex(16, 16);
   configureCanvas();
   return true;
@@ -56,11 +65,10 @@ function configureCanvas() {
   }
   if (fmt !== curFmt) {
     curFmt = fmt;
-    const mod = device.createShaderModule({ code: SHADER_SRC });
     pipeline = device.createRenderPipeline({
       layout: 'auto',
-      vertex: { module: mod, entryPoint: 'vs' },
-      fragment: { module: mod, entryPoint: 'fs', targets: [{ format: fmt }] },
+      vertex: { module: shaderMod, entryPoint: 'vs' },
+      fragment: { module: shaderMod, entryPoint: 'fs', targets: [{ format: fmt }] },
       primitive: { topology: 'triangle-list' },
     });
     bindGroup = null;
@@ -70,10 +78,13 @@ function configureCanvas() {
 function makeSrcTex(w, h) {
   if (srcTex && srcW === w && srcH === h) return;
   if (srcTex) srcTex.destroy();
+  if (devTex) devTex.destroy();
   srcW = w; srcH = h;
   srcTex = device.createTexture({ size: [w, h], format: 'rgba8unorm',
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
-  bindGroup = null;
+  devTex = device.createTexture({ size: [w, h], format: 'rgba16float',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+  bindGroup = null; bindGroupDev = null;
   fitCanvas();
 }
 
@@ -481,11 +492,21 @@ function frame(t) {
     bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: uniformBuf } },
       { binding: 1, resource: srcTex.createView() },
+      { binding: 2, resource: sampler },
+      { binding: 3, resource: devTex.createView() } ] });
+    bindGroupDev = device.createBindGroup({ layout: pipelineDev.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: uniformBuf } },
+      { binding: 1, resource: srcTex.createView() },
       { binding: 2, resource: sampler } ] });
   }
   packUniforms(t / 1000);
   device.queue.writeBuffer(uniformBuf, 0, U);
   const enc = device.createCommandEncoder();
+  // pass A: develop the negative at source resolution (grain-free fractions)
+  const passA = enc.beginRenderPass({ colorAttachments: [{ view: devTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }] });
+  passA.setPipeline(pipelineDev); passA.setBindGroup(0, bindGroupDev); passA.draw(3);
+  passA.end();
+  // pass B: grain + print + ACES to the canvas
   const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
   pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.draw(3);
   pass.end();
