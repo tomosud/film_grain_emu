@@ -25,9 +25,40 @@ const S = {
 let device, ctx, pipeline, pipelineDev, pipelineGrain, shaderMod, uniformBuf, sampler, tileSampGPU, srcTex, devTex, grainTileTex, srcW = 0, srcH = 0, bindGroup, bindGroupDev, bindGroupGrain, curFmt = '';
 let tileDirty = true, lastTileKey = '';
 const TILE_SIZE = 512;
+// measured per-layer mean of the grain plate (MC estimator bias correction)
+const tileMean = [0.5, 0.5, 0.5];
+let tileReadBuf = null, tileReadBusy = false, tileReadPending = false;
+
+function decodeF16(u) {
+  const s = (u & 0x8000) ? -1 : 1, e = (u >> 10) & 0x1f, m = u & 0x3ff;
+  if (e === 0) return s * m * 2 ** -24;
+  if (e === 31) return m ? NaN : s * Infinity;
+  return s * (1 + m / 1024) * 2 ** (e - 15);
+}
+
+async function readTileMean() {
+  if (tileReadBusy) { tileReadPending = true; return; }
+  tileReadBusy = true;
+  try {
+    const bytesPerRow = TILE_SIZE * 8; // rgba16float
+    if (!tileReadBuf) tileReadBuf = device.createBuffer({ size: bytesPerRow * TILE_SIZE, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = device.createCommandEncoder();
+    enc.copyTextureToBuffer({ texture: grainTileTex }, { buffer: tileReadBuf, bytesPerRow }, [TILE_SIZE, TILE_SIZE]);
+    device.queue.submit([enc.finish()]);
+    await tileReadBuf.mapAsync(GPUMapMode.READ);
+    const words = new Uint16Array(tileReadBuf.getMappedRange());
+    let r = 0, g = 0, b = 0;
+    for (let i = 0; i < words.length; i += 4) { r += decodeF16(words[i]); g += decodeF16(words[i + 1]); b += decodeF16(words[i + 2]); }
+    const n = TILE_SIZE * TILE_SIZE;
+    tileMean[0] = r / n; tileMean[1] = g / n; tileMean[2] = b / n;
+    tileReadBuf.unmap();
+  } catch (e) { /* keep previous means */ }
+  tileReadBusy = false;
+  if (tileReadPending) { tileReadPending = false; readTileMean(); }
+}
 const UNAMES = ['srcSize','view','zoomPan','exposure','grain0','layerR','layerSig','grainMisc',
   'negMatR','negMatG','negMatB','curveR','curveG','curveB','dir','printCrv','printL',
-  'halation','halTint','fx','outp'];
+  'halation','halTint','fx','outp','tileMean'];
 const UOFF = Object.fromEntries(UNAMES.map((n, i) => [n, i * 4]));
 const U = new Float32Array(UNAMES.length * 4);
 const setU = (n, x = 0, y = 0, z = 0, w = 0) => { const o = UOFF[n]; U[o] = x; U[o+1] = y; U[o+2] = z; U[o+3] = w; };
@@ -58,7 +89,7 @@ async function initGPU() {
   });
   tileSampGPU = device.createSampler({ addressModeU: 'repeat', addressModeV: 'repeat', magFilter: 'linear', minFilter: 'linear' });
   grainTileTex = device.createTexture({ size: [TILE_SIZE, TILE_SIZE], format: 'rgba16float',
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
   bindGroupGrain = device.createBindGroup({ layout: pipelineGrain.getBindGroupLayout(0), entries: [
     { binding: 0, resource: { buffer: uniformBuf } } ] });
   makeSrcTex(16, 16);
@@ -343,7 +374,7 @@ function fillSelect(id, obj, cur) {
 function updateLabels() {
   const lbl = {
     '#exposureV': S.exposure.toFixed(1) + ' EV', '#samplesV': S.samples,
-    '#intensityV': S.grainIntensity.toFixed(2), '#sizeMulV': '×' + S.sizeMul.toFixed(2),
+    '#intensityV': S.grainIntensity.toFixed(2), '#sizeMulV': '×' + (S.sizeMul < 0.2 ? S.sizeMul.toFixed(3) : S.sizeMul.toFixed(2)),
     '#blurV': S.blurSigmaUm.toFixed(0) + 'µm', '#fastGainV': S.fastGain.toFixed(2),
     '#toneSV': S.toneS.toFixed(2), '#toneMV': S.toneM.toFixed(2), '#toneHV': S.toneH.toFixed(2),
     '#dirV': S.dirScale.toFixed(2), '#halV': S.halScale.toFixed(2),
@@ -365,7 +396,9 @@ function initUI() {
   $('#printSel').addEventListener('change', e => { S.print = e.target.value; });
   $('#gaugeSel').addEventListener('change', e => { S.gauge = e.target.value; });
   bind('#exposure', 'exposure'); bind('#samples', 'samples'); bind('#intensity', 'grainIntensity');
-  bind('#sizeMul', 'sizeMul'); bind('#blurSigma', 'blurSigmaUm'); bind('#fastGain', 'fastGain');
+  // log2 slider: equal drag distance = equal size ratio, fine control at small sizes
+  $('#sizeMul').addEventListener('input', e => { S.sizeMul = Math.pow(2, +e.target.value); updateLabels(); });
+  bind('#blurSigma', 'blurSigmaUm'); bind('#fastGain', 'fastGain');
   bind('#toneS', 'toneS'); bind('#toneM', 'toneM'); bind('#toneH', 'toneH');
   bind('#dirScale', 'dirScale'); bind('#halScale', 'halScale');
   bind('#weave', 'weave'); bind('#flicker', 'flicker'); bind('#vignette', 'vignette');
@@ -489,6 +522,7 @@ function packUniforms(t) {
   setU('halTint', ...hal.tint, 0);
   setU('fx', S.vignette, S.dust, S.scratch, 0);
   setU('outp', S.hdr ? 1 : 0, S.hdr ? S.peakNits : 100, S.satTrim, S.showMode);
+  setU('tileMean', tileMean[0], tileMean[1], tileMean[2], 0);
 }
 
 function uploadFrame() {
@@ -548,8 +582,9 @@ function frame(t) {
   device.queue.writeBuffer(uniformBuf, 0, U);
   const enc = device.createCommandEncoder();
   // pass G (rare): bake the Boolean grain plate when grain params changed
+  let tileBaked = false;
   if (tileDirty && S.grainMode === 0) {
-    tileDirty = false;
+    tileDirty = false; tileBaked = true;
     const pG = enc.beginRenderPass({ colorAttachments: [{ view: grainTileTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.5, g: 0.5, b: 0.5, a: 1 } }] });
     pG.setPipeline(pipelineGrain); pG.setBindGroup(0, bindGroupGrain); pG.draw(3);
     pG.end();
@@ -563,6 +598,7 @@ function frame(t) {
   pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.draw(3);
   pass.end();
   device.queue.submit([enc.finish()]);
+  if (tileBaked) readTileMean();
   gpuBusy = true; renderedN++;
   const t0 = performance.now();
   // only trust the timing when the page is actually being presented —
@@ -585,7 +621,7 @@ function fpsTick(t) {
   }
 }
 // debug/benchmark handle
-window.__fgl = () => ({ gpuMs: +gpuMs.toFixed(1), gpuMsAvg: +gpuMsAvg.toFixed(1), samples: S.samples, mode: S.grainMode, canvas: [canvas.width, canvas.height], src: [srcW, srcH] });
+window.__fgl = () => ({ gpuMs: +gpuMs.toFixed(1), gpuMsAvg: +gpuMsAvg.toFixed(1), samples: S.samples, mode: S.grainMode, canvas: [canvas.width, canvas.height], src: [srcW, srcH], tileMean: tileMean.map(v => +v.toFixed(4)) });
 // offscreen benchmark: pure GPU cost at source resolution, no canvas presentation
 window.__bench = async (grainMode, samples, iters = 20) => {
   const saveM = S.grainMode, saveS = S.samples;

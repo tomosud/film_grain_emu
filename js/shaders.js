@@ -28,6 +28,7 @@ struct U {
   halTint   : vec4f, // tint rgb
   fx        : vec4f, // vignette, dustAmt, scratchAmt, reserved
   outp      : vec4f, // outputMode (0=SDR,1=HDR extended), peakNits, satTrim, showMode(0 result,1 original,2 negative)
+  tileMean  : vec4f, // measured mean of the grain plate per layer (MC estimator bias correction)
 };
 
 @group(0) @binding(0) var<uniform> u : U;
@@ -232,11 +233,14 @@ fn tileDeviation(pixPos: vec2f, layer: u32) -> f32 {
   let off = vec2f(f32(h.x & 8191u), f32(h.y & 8191u)) * 0.25;
   let tuv = (pixPos * tz + off) / TILE;
   let smp = textureSampleLevel(grainTile, tileSamp, tuv, 0.0);
-  var v : f32;
-  if (layer == 0u) { v = smp.x; } else if (layer == 1u) { v = smp.y; } else { v = smp.z; }
-  // NOTE: no per-frame sign flip — the tile's mean is not exactly 0.5, so a
-  // flip modulates whole-frame brightness and reads as blinking.
-  return v - 0.5;
+  var v : f32; var m : f32;
+  if (layer == 0u) { v = smp.x; m = u.tileMean.x; }
+  else if (layer == 1u) { v = smp.y; m = u.tileMean.y; }
+  else { v = smp.z; m = u.tileMean.z; }
+  // subtract the MEASURED mean, not 0.5: the MC estimator is slightly biased
+  // (Poisson caps), and a constant offset here shifts density and saturation
+  // through the steep print curve. No per-frame sign flip (reads as blinking).
+  return v - m;
 }
 
 // fast approximation: band-limited Gaussian value noise, std ~ sqrt(p(1-p)) scaled by grain/filter area ratio
