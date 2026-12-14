@@ -104,27 +104,29 @@ export const GAUGES = {
 };
 
 export const DEFAULTS = {
-  stock: 'eastman-5247',
-  print: '2383',
+  stock: 'vision3-500t',
+  print: '2393',
   gauge: '35mm-academy',
-  exposure: 0.0,
-  grainMode: 1,          // 0 = Monte Carlo (Boolean model), 1 = analytic approx (default)
+  exposure: -0.3,
+  grainMode: 0,          // 0 = Monte Carlo (Boolean model), 1 = analytic approx
   samples: 32,
-  blurSigmaUm: 10,       // scanner/printer+HVS Gaussian filter sigma in micrometers
-  grainIntensity: 1.0,
-  fastGain: 0.4,
-  chromaSep: 0.5,
+  blurSigmaUm: 25,       // scanner/printer+HVS Gaussian filter sigma in micrometers
+  grainIntensity: 0.92,
+  sizeMul: 1.15,
+  fastGain: 1.25,
+  chromaSep: 0.46,
   autoPerf: true,
-  toneS: 1.0, toneM: 1.0, toneH: 1.0,
+  toneS: 0.0, toneM: 1.1, toneH: 1.35,
   dirScale: 1.0,
-  halScale: 1.0,
-  weave: 0.35,           // gate weave amplitude (px at 1080p-ish)
-  flicker: 0.04,
+  halScale: 1.1,
+  weave: 1.25,           // gate weave amplitude (px at 1080p-ish)
+  flicker: 0.025,
   vignette: 0.12,
-  dust: 0.0,
+  dust: 0.08,
   scratch: 0.0,
-  satTrim: 1.0,
-  surround: 1.25,       // dark-surround (theatrical) -> monitor gamma compensation
+  satTrim: 1.28,
+  surround: 1.35,       // dark-surround (theatrical) -> monitor gamma compensation
+  plR: 0, plG: -0.02, plB: 0, // printer-light trims
   hdr: false,
   peakNits: 1000,
 };

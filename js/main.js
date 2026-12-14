@@ -12,7 +12,6 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 // ---------------------------------------------------------------- state
 const S = {
   ...DEFAULTS,
-  sizeMul: 1.0,
   zoom: 1, panX: 0, panY: 0,
   split: 0,
   showMode: 0, // 0 result, 1 original, 2 negative
@@ -231,10 +230,38 @@ function parseYtId(url) {
 function ytShow() { $('#ytWrap').hidden = false; }
 function ytHide() { $('#ytWrap').hidden = true; $('#ytOverlayHint').hidden = true; canvas.classList.remove('overlay'); }
 
+// ---- YouTube history (localStorage, newest first, max 20)
+const YT_HIST_MAX = 20;
+function ytHistLoad() { try { return JSON.parse(localStorage.getItem('ytHistory')) || []; } catch { return []; } }
+function ytHistSave(list) { try { localStorage.setItem('ytHistory', JSON.stringify(list.slice(0, YT_HIST_MAX))); } catch {} }
+function ytHistAdd(id, title) {
+  const list = ytHistLoad().filter(e => e.id !== id);
+  list.unshift({ id, title: title || id, at: Date.now() });
+  ytHistSave(list); ytHistRender();
+}
+function ytHistTitle(id, title) { // fill the title in once the player knows it
+  if (!title) return;
+  const list = ytHistLoad();
+  const e = list.find(x => x.id === id);
+  if (e && e.title !== title) { e.title = title; ytHistSave(list); ytHistRender(); }
+}
+function ytHistRender() {
+  const sel = $('#ytHist'); if (!sel) return;
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">履歴…</option>';
+  for (const e of ytHistLoad()) {
+    const o = document.createElement('option');
+    o.value = e.id; o.textContent = e.title.length > 42 ? e.title.slice(0, 42) + '…' : e.title;
+    sel.append(o);
+  }
+  sel.value = cur && [...sel.options].some(o => o.value === cur) ? cur : '';
+}
+
 $('#ytLoad').addEventListener('click', () => {
   const id = parseYtId($('#ytUrl').value);
   if (!id) return toast('YouTube の URL または動画 ID を入れてください');
   ytId = id;
+  ytHistAdd(id);
   stopCapture();
   const el = $('#ytFrame');
   el.src = `https://www.youtube.com/embed/${id}?rel=0&playsinline=1&enablejsapi=1&origin=${encodeURIComponent(location.origin)}`;
@@ -341,9 +368,17 @@ $('#ytSeek').addEventListener('input', e => {
   try { ytPlayer.seekTo(+e.target.value, true); } catch { toast('プレイヤーをまだ操作できません'); }
 });
 $('#ytSeek').addEventListener('change', () => { ytSeekDrag = false; });
+$('#ytHist').addEventListener('change', e => {
+  if (!e.target.value) return;
+  $('#ytUrl').value = e.target.value;
+  $('#ytLoad').click();
+});
+ytHistRender();
+
 setInterval(() => {
   if (!ytPlayer || ytSeekDrag) return;
   try {
+    if (ytId) ytHistTitle(ytId, ytPlayer.getVideoData?.().title);
     const dur = ytPlayer.getDuration(), cur = ytPlayer.getCurrentTime();
     if (!dur) return;
     const el = $('#ytSeek');
@@ -414,7 +449,6 @@ function updateLabels() {
   for (const [k, v] of Object.entries(lbl)) { const e = $(k); if (e) e.textContent = v; }
 }
 
-S.plR = 0; S.plG = 0; S.plB = 0;
 function initUI() {
   fillSelect('#stockSel', FILM_STOCKS, S.stock);
   fillSelect('#printSel', PRINT_STOCKS, S.print);
@@ -424,6 +458,7 @@ function initUI() {
   $('#gaugeSel').addEventListener('change', e => { S.gauge = e.target.value; });
   bind('#exposure', 'exposure'); bind('#samples', 'samples'); bind('#intensity', 'grainIntensity');
   // log2 slider: equal drag distance = equal size ratio, fine control at small sizes
+  $('#sizeMul').value = Math.log2(S.sizeMul);
   $('#sizeMul').addEventListener('input', e => { S.sizeMul = Math.pow(2, +e.target.value); updateLabels(); });
   bind('#blurSigma', 'blurSigmaUm'); bind('#fastGain', 'fastGain');
   bind('#toneS', 'toneS'); bind('#toneM', 'toneM'); bind('#toneH', 'toneH');
