@@ -234,8 +234,9 @@ fn tileDeviation(pixPos: vec2f, layer: u32) -> f32 {
   let smp = textureSampleLevel(grainTile, tileSamp, tuv, 0.0);
   var v : f32;
   if (layer == 0u) { v = smp.x; } else if (layer == 1u) { v = smp.y; } else { v = smp.z; }
-  let sgn = select(1.0, -1.0, (h.z & 1u) == 1u);
-  return (v - 0.5) * sgn;
+  // NOTE: no per-frame sign flip — the tile's mean is not exactly 0.5, so a
+  // flip modulates whole-frame brightness and reads as blinking.
+  return v - 0.5;
 }
 
 // fast approximation: band-limited Gaussian value noise, std ~ sqrt(p(1-p)) scaled by grain/filter area ratio

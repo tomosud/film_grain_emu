@@ -565,8 +565,12 @@ function frame(t) {
   device.queue.submit([enc.finish()]);
   gpuBusy = true; renderedN++;
   const t0 = performance.now();
+  // only trust the timing when the page is actually being presented —
+  // a hidden/occluded page throttles callbacks and inflates the numbers
+  const trustTiming = document.visibilityState === 'visible' && dt < 0.09;
   device.queue.onSubmittedWorkDone().then(() => {
     gpuBusy = false;
+    if (!trustTiming) return;
     gpuMs = performance.now() - t0;
     gpuMsAvg = gpuMsAvg ? gpuMsAvg * 0.85 + gpuMs * 0.15 : gpuMs;
     autoGuard();
