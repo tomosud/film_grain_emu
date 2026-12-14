@@ -133,7 +133,7 @@ fn targetP(uv: vec2f) -> vec3f {
 
 const P_EPS = 0.999;
 
-fn grainMC(pixPos: vec2f, layer: u32, rMean: f32, sigLog: f32) -> f32 {
+fn grainMC(pixPos: vec2f, layer: u32, rMean: f32, sigLog: f32, pTarget: f32) -> f32 {
   let seed = u32(u.grain0.w);
   let nSamples = max(u32(u.grain0.y), 1u);
   let sigBlur = u.grain0.z;
@@ -164,38 +164,56 @@ fn grainMC(pixPos: vec2f, layer: u32, rMean: f32, sigLog: f32) -> f32 {
     }
   }
 
-  var hits = 0u;
+  // sample offsets first (stratified Box-Muller), then generate each grain ONCE
+  // and test all samples against it — bitmask coverage, early-out when full
+  let nS = min(nSamples, 64u);
+  var offs : array<vec2f, 64>;
   var sState = hash1(vec3u(bitcast<u32>(pixPos.x), bitcast<u32>(pixPos.y), seed ^ (layer*0x9E3779B9u)));
-  for (var s = 0u; s < nSamples; s++) {
-    let g = gauss2(&sState);
-    let q = pixPos + g * sigBlur;           // filtered sample point
-    var covered = false;
-    for (var j = 0; j < 3 && !covered; j++) {
-      for (var i = 0; i < 3 && !covered; i++) {
-        let c = baseCell + vec2i(i-1, j-1);
-        // deterministic per-cell RNG stream
-        var cState = hash1(vec3u(u32(c.x+32768), u32(c.y+32768), seed ^ (layer*0x85EBCA6Bu) ^ 0xC2B2AE35u));
-        let lamC = lam[j*3+i];
-        // Poisson via Knuth, capped
-        let L = exp(-min(lamC, 12.0));
-        var k = 0u; var pprod = 1.0;
-        loop {
-          pprod *= nextRand(&cState);
-          if (pprod <= L || k >= 24u) { break; }
-          k++;
-          // grain k in this cell
-          let gx = nextRand(&cState); let gy = nextRand(&cState);
-          let gr = nextRand(&cState);
-          let center = (vec2f(c) + vec2f(gx, gy)) * cell;
-          let radius = min(exp(muLog + sl * (gr*2.0-1.0)*1.6), rMax); // cheap ~gauss via uniform stretch
-          let d = q - center;
-          if (dot(d,d) < radius*radius) { covered = true; break; }
+  for (var s = 0u; s < nS; s++) {
+    let r1 = (f32(s) + nextRand(&sState)) / f32(nS);
+    let mm = sqrt(-2.0*log(max(1.0 - r1, 1e-7)));
+    let ang = 6.2831853 * nextRand(&sState);
+    offs[s] = vec2f(mm*cos(ang), mm*sin(ang)) * sigBlur;
+  }
+  let fullLo = select((1u << nS) - 1u, 0xFFFFFFFFu, nS >= 32u);
+  let fullHi = select(0u, select((1u << (nS - 32u)) - 1u, 0xFFFFFFFFu, nS >= 64u), nS > 32u);
+  var covLo = 0u; var covHi = 0u;
+  for (var j = 0; j < 3; j++) {
+    for (var i = 0; i < 3; i++) {
+      if (covLo == fullLo && covHi == fullHi) { break; }
+      let c = baseCell + vec2i(i-1, j-1);
+      // deterministic per-cell RNG stream (grains identical for every sample)
+      var cState = hash1(vec3u(u32(c.x+32768), u32(c.y+32768), seed ^ (layer*0x85EBCA6Bu) ^ 0xC2B2AE35u));
+      let L = exp(-min(lam[j*3+i], 8.0));
+      var k = 0u; var pprod = 1.0;
+      loop {
+        pprod *= nextRand(&cState);
+        if (pprod <= L || k >= 16u) { break; }
+        k++;
+        let gx = nextRand(&cState); let gy = nextRand(&cState);
+        let gr = nextRand(&cState);
+        let center = (vec2f(c) + vec2f(gx, gy)) * cell;
+        let radius = min(exp(muLog + sl * (gr*2.0-1.0)*1.6), rMax); // cheap ~gauss via uniform stretch
+        let r2 = radius*radius;
+        for (var s = 0u; s < nS; s++) {
+          let bitLo = select(0u, 1u << s, s < 32u);
+          let bitHi = select(0u, 1u << (s - 32u), s >= 32u);
+          if ((covLo & bitLo) != 0u || (covHi & bitHi) != 0u) { continue; }
+          let d = pixPos + offs[s] - center;
+          if (dot(d,d) < r2) { covLo |= bitLo; covHi |= bitHi; }
         }
       }
     }
-    if (covered) { hits++; }
   }
-  return f32(hits) / f32(nSamples);
+  let hits = countOneBits(covLo) + countOneBits(covHi);
+  // Wiener shrink: remove the white estimator noise (var ~ p(1-p)/N) while
+  // keeping the true filtered-Boolean grain variance (~ p(1-p)*ag/(ag+af))
+  let c = f32(hits) / f32(nS);
+  let ag = 3.14159265 * er2;
+  let af = 12.566 * sigBlur * sigBlur + 1.0;
+  let nF = f32(nS);
+  let shrink = nF * ag / (nF * ag + ag + af);
+  return clamp(pTarget + (c - pTarget) * shrink, 0.0, 1.0);
 }
 
 // fast approximation: band-limited Gaussian value noise, std ~ sqrt(p(1-p)) scaled by grain/filter area ratio
@@ -376,15 +394,15 @@ fn fs(in: VSOut) -> @location(0) vec4f {
     // single silver layer, luminance-driven, fully correlated across channels
     let lum = dot(pT, vec3f(0.30,0.55,0.15));
     var g : f32;
-    if (mcMode) { g = grainMC(pixPos, 3u, u.layerR.x, u.layerSig.x); }
+    if (mcMode) { g = grainMC(pixPos, 3u, u.layerR.x, u.layerSig.x, lum); }
     else { g = grainFast(pixPos, lum, 3u, u.layerR.x); }
     pG = clamp(pT + vec3f(g - lum), vec3f(0.0), vec3f(1.0));
   } else {
     if (mcMode) {
       pG = vec3f(
-        grainMC(pixPos, 0u, u.layerR.x, u.layerSig.x),
-        grainMC(pixPos, 1u, u.layerR.y, u.layerSig.y),
-        grainMC(pixPos, 2u, u.layerR.z, u.layerSig.z));
+        grainMC(pixPos, 0u, u.layerR.x, u.layerSig.x, pT.x),
+        grainMC(pixPos, 1u, u.layerR.y, u.layerSig.y, pT.y),
+        grainMC(pixPos, 2u, u.layerR.z, u.layerSig.z, pT.z));
       // chroma separation control: project grain deviation onto luma when < 1
       let dev = pG - pT;
       let lumDev = dot(dev, vec3f(0.30, 0.55, 0.15));

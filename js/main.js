@@ -1,7 +1,7 @@
 // Film Grain Lab — physically-based film emulation (WebGPU)
 // Sources: local video / image / YouTube (tab share + Element Capture)
-import { SHADER_SRC } from './shaders.js?v=10';
-import { FILM_STOCKS, PRINT_STOCKS, GAUGES, DEFAULTS } from './film.js?v=10';
+import { SHADER_SRC } from './shaders.js?v=11';
+import { FILM_STOCKS, PRINT_STOCKS, GAUGES, DEFAULTS } from './film.js?v=11';
 
 'use strict';
 const $ = s => document.querySelector(s);
@@ -212,6 +212,7 @@ $('#ytCapture').addEventListener('click', async () => {
   capVideo.muted = true; capVideo.srcObject = stream;
   await capVideo.play();
   track.addEventListener('ended', stopCapture);
+  attachFrameTicker(capVideo, 'capture');
   // watchdog: no frames (wrong surface shared) or black frames (element not eligible)
   let frames = 0;
   const myVideo = capVideo;
@@ -350,6 +351,28 @@ function initUI() {
   updateLabels();
 }
 
+// ---------------------------------------------------------------- source-frame sync
+// grain/weave/flicker/dust advance ONLY when the source presents a new frame
+// (video & capture: requestVideoFrameCallback; image: fixed 24fps clock).
+// Pausing the video therefore freezes the grain completely.
+let grainFrame = 1, lastTickAt = 0, imgAcc = 0;
+function tickSourceFrame() {
+  const now = performance.now();
+  const dt = clamp((now - lastTickAt) / 1000 || 0.042, 0.001, 0.1);
+  lastTickAt = now;
+  grainFrame++;
+  stepMotion(dt);
+}
+function attachFrameTicker(vid, kind) {
+  if (!vid.requestVideoFrameCallback) { vid._noRVFC = true; return; }
+  const cb = () => {
+    if ((kind === 'video' && vid !== lv) || (kind === 'capture' && vid !== capVideo)) return; // stale
+    if (S.srcKind === kind) tickSourceFrame();
+    vid.requestVideoFrameCallback(cb);
+  };
+  vid.requestVideoFrameCallback(cb);
+}
+
 // ---------------------------------------------------------------- motion (weave / flicker) — OU random walks
 const weaveSt = { x: 0, y: 0, vx: 0, vy: 0 };
 let flickerV = 1;
@@ -407,11 +430,11 @@ function packUniforms(t) {
   const weaveAmp = S.weave * srcH / 1080;
   const flick = 1 + (flickerV - 1) * (S.flicker > 0 ? 1 : 0) * clamp(S.flicker * 25, 0, 1);
 
-  setU('srcSize', srcW, srcH, t, S.frame);
+  setU('srcSize', srcW, srcH, t, grainFrame);
   setU('view', canvas.width, canvas.height, S.showMode === 0 ? S.split : 0, 0);
   setU('zoomPan', S.zoom, S.panX, S.panY, S.chromaSep);
   setU('exposure', S.exposure, flick, weaveSt.x * weaveAmp * 3, weaveSt.y * weaveAmp * 3);
-  setU('grain0', S.grainMode, S.samples, blurPx, (S.frame * 2654435761) >>> 8 & 0xffff);
+  setU('grain0', S.grainMode, S.samples, blurPx, (grainFrame * 2654435761) >>> 8 & 0xffff);
   setU('layerR', rPx[0], rPx[1], rPx[2], S.fastGain);
   setU('layerSig', stock.grainSig[0], stock.grainSig[1], stock.grainSig[2], stock.mono ? 1 : 0);
   setU('grainMisc', S.grainIntensity, S.toneS, S.toneM, S.toneH);
@@ -448,8 +471,11 @@ function frame(t) {
   requestAnimationFrame(frame);
   if (!device) return;
   const dt = Math.min((t - lastT) / 1000 || 0.016, 0.1); lastT = t;
-  stepMotion(dt);
-  S.frame++;
+  // image (and browsers without requestVideoFrameCallback): fixed 24fps grain clock
+  if (S.srcKind === 'image' || (S.srcKind === 'video' && lv._noRVFC) || (S.srcKind === 'capture' && capVideo && capVideo._noRVFC)) {
+    imgAcc += dt;
+    if (imgAcc >= 1 / 24) { imgAcc = 0; tickSourceFrame(); }
+  }
   uploadFrame();
   if (!bindGroup) {
     bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
@@ -472,5 +498,6 @@ function frame(t) {
 // ---------------------------------------------------------------- boot
 (async () => {
   initUI();
+  attachFrameTicker(lv, 'video');
   if (await initGPU()) requestAnimationFrame(frame);
 })();
