@@ -326,6 +326,25 @@ $('#ytPlay').addEventListener('click', () => { try { const st = ytPlayer.getPlay
 $('#ytBack').addEventListener('click', () => { try { ytPlayer.seekTo(ytPlayer.getCurrentTime() - 10, true); } catch {} });
 $('#ytFwd').addEventListener('click', () => { try { ytPlayer.seekTo(ytPlayer.getCurrentTime() + 10, true); } catch {} });
 
+// YouTube seek bar: live position while processing, drag to seek
+let ytSeekDrag = false;
+$('#ytSeek').addEventListener('input', e => {
+  ytSeekDrag = true;
+  try { ytPlayer.seekTo(+e.target.value, true); } catch { toast('プレイヤーをまだ操作できません'); }
+});
+$('#ytSeek').addEventListener('change', () => { ytSeekDrag = false; });
+setInterval(() => {
+  if (!ytPlayer || ytSeekDrag) return;
+  try {
+    const dur = ytPlayer.getDuration(), cur = ytPlayer.getCurrentTime();
+    if (!dur) return;
+    const el = $('#ytSeek');
+    if (+el.max !== dur) el.max = dur;
+    el.value = cur;
+    $('#ytTime').textContent = fmtTime(cur) + ' / ' + fmtTime(dur);
+  } catch { /* player not ready */ }
+}, 500);
+
 // ---------------------------------------------------------------- zoom / pan
 let dragging = null;
 canvas.addEventListener('wheel', e => {
