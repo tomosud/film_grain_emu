@@ -487,6 +487,15 @@ fn fs(in: VSOut) -> @location(0) vec4f {
     outAP1 = pow(vec3f(10.0), -Dprint) * u.dir.y;
   }
 
+  // ---- 5b. dark-surround -> monitor compensation (Bartleson-Breneman):
+  // the neg*print chain carries theatrical system gamma (~1.5) meant for a
+  // dark cinema. Viewed on a monitor it reads as crushed blacks and extra
+  // saturation, so unwind part of it around mid gray.
+  if (u.printL.w <= 0.5) {
+    let sg = max(u.fx.w, 1.0);
+    outAP1 = 0.18 * pow(max(outAP1, vec3f(0.0)) / 0.18, vec3f(1.0 / sg));
+  }
+
   // ---- 6. dust & scratches
   let ds = dustScratch(uv, frame);
   outAP1 = mix(outAP1, vec3f(0.002), ds.x);

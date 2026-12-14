@@ -148,8 +148,15 @@ function fitCanvas() {
   }
   if (canvas.width !== bw) canvas.width = bw;
   if (canvas.height !== bh) canvas.height = bh;
+  // ytWrap is ALWAYS 16:9 (the YouTube player's aspect), independent of the
+  // current processing source — before capture starts srcW is 16x16 (1:1) and
+  // sizing ytWrap from it made Element Capture grab a square region
   const yw = $('#ytWrap');
-  if (yw) { yw.style.width = w + 'px'; yw.style.height = h + 'px'; }
+  if (yw) {
+    let yww, ywh;
+    if (bar > 16 / 9) { ywh = box.height; yww = ywh * 16 / 9; } else { yww = box.width; ywh = yww * 9 / 16; }
+    yw.style.width = yww + 'px'; yw.style.height = ywh + 'px';
+  }
 }
 addEventListener('resize', fitCanvas);
 
@@ -163,6 +170,7 @@ let imageBitmap = null, needImageUpload = false;
 let capStream = null, capVideo = null, capMode = '';
 
 function setSource(kind) {
+  S.zoom = 1; S.panX = 0; S.panY = 0; uiZoom(); // a new source never starts zoomed in
   S.srcKind = kind;
   document.body.dataset.src = kind;
   $('#transport').hidden = kind !== 'video';
@@ -399,7 +407,7 @@ function updateLabels() {
     '#dirV': S.dirScale.toFixed(2), '#halV': S.halScale.toFixed(2),
     '#weaveV': S.weave.toFixed(2), '#flickerV': S.flicker.toFixed(3),
     '#vigV': S.vignette.toFixed(2), '#dustV': S.dust.toFixed(2), '#scrV': S.scratch.toFixed(2),
-    '#satV': S.satTrim.toFixed(2), '#splitV': S.split <= 0 ? 'オフ' : (S.split * 100).toFixed(0) + '%',
+    '#satV': S.satTrim.toFixed(2), '#surroundV': (S.surround ?? 1.25).toFixed(2), '#splitV': S.split <= 0 ? 'オフ' : (S.split * 100).toFixed(0) + '%',
     '#chromaSepV': (S.chromaSep ?? 0).toFixed(2),
     '#plRV': S.plR.toFixed(2), '#plGV': S.plG.toFixed(2), '#plBV': S.plB.toFixed(2),
   };
@@ -421,7 +429,7 @@ function initUI() {
   bind('#toneS', 'toneS'); bind('#toneM', 'toneM'); bind('#toneH', 'toneH');
   bind('#dirScale', 'dirScale'); bind('#halScale', 'halScale');
   bind('#weave', 'weave'); bind('#flicker', 'flicker'); bind('#vignette', 'vignette');
-  bind('#dust', 'dust'); bind('#scratch', 'scratch'); bind('#satTrim', 'satTrim');
+  bind('#dust', 'dust'); bind('#scratch', 'scratch'); bind('#satTrim', 'satTrim'); bind('#surround', 'surround');
   bind('#split', 'split'); bind('#plR', 'plR'); bind('#plG', 'plG'); bind('#plB', 'plB');
   bind('#chromaSep', 'chromaSep'); bind('#autoPerf', 'autoPerf');
   $('#grainMode').addEventListener('change', e => { S.grainMode = +e.target.value; });
@@ -498,10 +506,13 @@ function chainCalib(stock, print, userLights) {
     gain = MID / Math.pow(10, Dmean);
   } else {
     const pc = print.curve;
-    const Ep = Math.pow(10, -Dmean); // neutralized: -D + L averages to -Dmean
-    const pp = logistic(log10(Ep), -Dmean, pc.k); // print curve centered on mid-gray neg density
-    const Dp = pc.Dmin + pp * (pc.Dmax - pc.Dmin);
+    // put mid gray at the stock's aim density (LAD), not at the logistic
+    // midpoint — leaves headroom toward Dmax so shadows keep separation
+    const ppMid = clamp((print.midD - pc.Dmin) / (pc.Dmax - pc.Dmin), 0.05, 0.95);
+    const off = Math.log(1 / ppMid - 1) / pc.k; // logistic shift so pp(mid)=ppMid
+    const Dp = pc.Dmin + ppMid * (pc.Dmax - pc.Dmin);
     gain = MID / Math.pow(10, -Dp);
+    return { lights, gain, printLogE0: -Dmean + off };
   }
   return { lights, gain, printLogE0: -Dmean };
 }
@@ -539,7 +550,7 @@ function packUniforms(t) {
   const hal = stock.halation;
   setU('halation', hal.strength * S.halScale, Math.max(hal.radiusUm / umPerPx, 2), hal.threshold, 0);
   setU('halTint', ...hal.tint, 0);
-  setU('fx', S.vignette, S.dust, S.scratch, 0);
+  setU('fx', S.vignette, S.dust, S.scratch, S.surround);
   setU('outp', S.hdr ? 1 : 0, S.hdr ? S.peakNits : 100, S.satTrim, S.showMode);
   setU('tileMean', tileMean[0], tileMean[1], tileMean[2], 0);
 }

@@ -87,8 +87,11 @@ export const FILM_STOCKS = {
 
 // Print stocks (positive). Logistic H&D in print-exposure domain.
 export const PRINT_STOCKS = {
-  '2383': { name: 'Kodak Vision 2383', curve: { off: 0, k: 3.7, Dmin: 0.05, Dmax: 3.6 }, lights: [0.00, 0.00, 0.00] },
-  '2393': { name: 'Kodak Premier 2393', curve: { off: 0, k: 3.6, Dmin: 0.04, Dmax: 4.0 }, lights: [0.00, 0.00, 0.00] },
+  // midD: aim print density of mid gray (spec LAD ~1.09). Centering the
+  // logistic ON mid gray would put mid at (Dmin+Dmax)/2 ≈ 1.8 and shove all
+  // scene shadows into the shoulder: lifted, flattened blacks.
+  '2383': { name: 'Kodak Vision 2383', curve: { off: 0, k: 3.7, Dmin: 0.05, Dmax: 3.6 }, midD: 1.09, lights: [0.00, 0.00, 0.00] },
+  '2393': { name: 'Kodak Premier 2393', curve: { off: 0, k: 3.6, Dmin: 0.04, Dmax: 4.0 }, midD: 1.09, lights: [0.00, 0.00, 0.00] },
   'scan': { name: 'ネガスキャン (プリントなし)', scan: true, lights: [0.0, 0.0, 0.0] },
 };
 
@@ -121,6 +124,7 @@ export const DEFAULTS = {
   dust: 0.0,
   scratch: 0.0,
   satTrim: 1.0,
+  surround: 1.25,       // dark-surround (theatrical) -> monitor gamma compensation
   hdr: false,
   peakNits: 1000,
 };
